@@ -12,6 +12,7 @@ import (
 
 	"github.com/Barredev/vaultpay-ledger/internal/config"
 	"github.com/Barredev/vaultpay-ledger/internal/repository/postgres"
+	redisrepo "github.com/Barredev/vaultpay-ledger/internal/repository/redis"
 	"github.com/Barredev/vaultpay-ledger/internal/service"
 	httptransport "github.com/Barredev/vaultpay-ledger/internal/transport/http"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -84,9 +85,10 @@ func main() {
 		logger.Info("connected to redis")
 	}
 
-	// Dependency injection: Repository -> Service -> HTTP Handlers -> Router.
+	// Dependency injection: Repositories (Postgres + Redis) -> Service -> HTTP Handlers -> Router.
 	ledgerRepo := postgres.NewLedgerRepository(pgPool)
-	ledgerSvc := service.NewLedgerService(ledgerRepo)
+	idempotencyCache := redisrepo.NewIdempotencyCache(redisClient, 24*time.Hour)
+	ledgerSvc := service.NewLedgerService(ledgerRepo, idempotencyCache, logger)
 	ledgerHandler := httptransport.NewLedgerHandler(ledgerSvc, logger)
 	healthHandler := httptransport.NewHealthHandler(pgPool, redisPinger{client: redisClient}, 2*time.Second)
 
