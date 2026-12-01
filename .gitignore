@@ -1,0 +1,23 @@
+# Binaries & build artifacts
+bin/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+vaultpay-ledger
+
+# Test & coverage files
+*.test
+*.out
+coverage.html
+
+# Local environment secrets
+.env
+.env.local
+
+# IDE & OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
