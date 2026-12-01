@@ -24,9 +24,11 @@ func NewRouter(logger *slog.Logger, health *HealthHandler, ledger *LedgerHandler
 		r.Route("/v1", func(r chi.Router) {
 			r.Post("/accounts", ledger.CreateAccount)
 			r.Get("/accounts/{id}", ledger.GetAccount)
+			r.Get("/accounts/{id}/ledger", ledger.ListAccountLedger)
 
 			r.Post("/transactions/topup", ledger.TopUp)
 			r.Post("/transactions/transfer", ledger.Transfer)
+			r.Post("/transactions/refund", ledger.Refund)
 		})
 	}
 

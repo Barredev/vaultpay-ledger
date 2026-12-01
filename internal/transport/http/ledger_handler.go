@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 
 	"github.com/Barredev/vaultpay-ledger/internal/domain"
 	"github.com/Barredev/vaultpay-ledger/internal/service"
@@ -20,8 +21,10 @@ const maxRequestBodyBytes int64 = 1 << 20 // 1 MiB
 type LedgerService interface {
 	CreateAccount(ctx context.Context, in service.CreateAccountInput) (domain.Account, error)
 	GetAccount(ctx context.Context, id uuid.UUID) (domain.Account, error)
-	TopUp(ctx context.Context, in service.TopUpInput) (domain.TransactionResult, error)
-	Transfer(ctx context.Context, in service.TransferInput) (domain.TransactionResult, error)
+	TopUp(ctx context.Context, in service.TopUpInput) (domain.TransactionResult, bool, error)
+	Transfer(ctx context.Context, in service.TransferInput) (domain.TransactionResult, bool, error)
+	Refund(ctx context.Context, in service.RefundInput) (domain.TransactionResult, bool, error)
+	ListAccountLedger(ctx context.Context, accountID uuid.UUID, cursorToken string, limit int) (domain.LedgerPage, error)
 }
 
 // LedgerHandler serves account and transaction endpoints under /v1.
@@ -56,6 +59,11 @@ type transferRequest struct {
 	Amount        int64          `json:"amount"`
 	Currency      string         `json:"currency"`
 	Metadata      map[string]any `json:"metadata"`
+}
+
+type refundRequest struct {
+	OriginalTransactionID string `json:"original_transaction_id"`
+	Reason                string `json:"reason"`
 }
 
 // CreateAccount handles POST /v1/accounts.
@@ -95,6 +103,33 @@ func (h *LedgerHandler) GetAccount(w http.ResponseWriter, r *http.Request) {
 	WriteJSON(w, http.StatusOK, acc)
 }
 
+// ListAccountLedger handles GET /v1/accounts/{id}/ledger?cursor=...&limit=20.
+func (h *LedgerHandler) ListAccountLedger(w http.ResponseWriter, r *http.Request) {
+	accountID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		h.handleDomainError(w, r, domain.ErrInvalidUUID)
+		return
+	}
+
+	limit := 0
+	if rawLimit := r.URL.Query().Get("limit"); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil {
+			h.handleDomainError(w, r, domain.ErrInvalidLimit)
+			return
+		}
+		limit = parsed
+	}
+
+	page, err := h.svc.ListAccountLedger(r.Context(), accountID, r.URL.Query().Get("cursor"), limit)
+	if err != nil {
+		h.handleDomainError(w, r, err)
+		return
+	}
+
+	WriteJSON(w, http.StatusOK, page)
+}
+
 // TopUp handles POST /v1/transactions/topup.
 func (h *LedgerHandler) TopUp(w http.ResponseWriter, r *http.Request) {
 	idempotencyKey := r.Header.Get("Idempotency-Key")
@@ -115,7 +150,7 @@ func (h *LedgerHandler) TopUp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := h.svc.TopUp(r.Context(), service.TopUpInput{
+	res, replayed, err := h.svc.TopUp(r.Context(), service.TopUpInput{
 		AccountID:      accountID,
 		Amount:         req.Amount,
 		Currency:       req.Currency,
@@ -127,6 +162,9 @@ func (h *LedgerHandler) TopUp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if replayed {
+		w.Header().Set("Idempotency-Replayed", "true")
+	}
 	WriteJSON(w, http.StatusCreated, res)
 }
 
@@ -155,7 +193,7 @@ func (h *LedgerHandler) Transfer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := h.svc.Transfer(r.Context(), service.TransferInput{
+	res, replayed, err := h.svc.Transfer(r.Context(), service.TransferInput{
 		FromAccountID:  fromID,
 		ToAccountID:    toID,
 		Amount:         req.Amount,
@@ -168,6 +206,45 @@ func (h *LedgerHandler) Transfer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if replayed {
+		w.Header().Set("Idempotency-Replayed", "true")
+	}
+	WriteJSON(w, http.StatusCreated, res)
+}
+
+// Refund handles POST /v1/transactions/refund.
+func (h *LedgerHandler) Refund(w http.ResponseWriter, r *http.Request) {
+	idempotencyKey := r.Header.Get("Idempotency-Key")
+	if idempotencyKey == "" {
+		h.handleDomainError(w, r, domain.ErrMissingIdempotencyKey)
+		return
+	}
+
+	var req refundRequest
+	if err := decodeStrictJSON(w, r, &req); err != nil {
+		WriteError(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+
+	origTxID, err := uuid.Parse(req.OriginalTransactionID)
+	if err != nil {
+		h.handleDomainError(w, r, domain.ErrInvalidUUID)
+		return
+	}
+
+	res, replayed, err := h.svc.Refund(r.Context(), service.RefundInput{
+		OriginalTransactionID: origTxID,
+		Reason:                req.Reason,
+		IdempotencyKey:        idempotencyKey,
+	})
+	if err != nil {
+		h.handleDomainError(w, r, err)
+		return
+	}
+
+	if replayed {
+		w.Header().Set("Idempotency-Replayed", "true")
+	}
 	WriteJSON(w, http.StatusCreated, res)
 }
 
@@ -179,17 +256,34 @@ func (h *LedgerHandler) handleDomainError(w http.ResponseWriter, r *http.Request
 		errors.Is(err, domain.ErrCurrencyMismatch),
 		errors.Is(err, domain.ErrSameAccountTransfer),
 		errors.Is(err, domain.ErrMissingIdempotencyKey),
+		errors.Is(err, domain.ErrInvalidCursor),
+		errors.Is(err, domain.ErrInvalidLimit),
 		errors.Is(err, domain.ErrInvalidUUID):
 		WriteError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", err.Error())
 
 	case errors.Is(err, domain.ErrAccountNotFound):
 		WriteError(w, r, http.StatusNotFound, "ACCOUNT_NOT_FOUND", err.Error())
 
+	case errors.Is(err, domain.ErrTransactionNotFound):
+		WriteError(w, r, http.StatusNotFound, "TRANSACTION_NOT_FOUND", err.Error())
+
 	case errors.Is(err, domain.ErrInsufficientFunds):
 		WriteError(w, r, http.StatusUnprocessableEntity, "INSUFFICIENT_FUNDS", err.Error())
 
 	case errors.Is(err, domain.ErrAccountFrozen):
 		WriteError(w, r, http.StatusUnprocessableEntity, "ACCOUNT_FROZEN", err.Error())
+
+	case errors.Is(err, domain.ErrTransactionNotRefundable):
+		WriteError(w, r, http.StatusUnprocessableEntity, "TRANSACTION_NOT_REFUNDABLE", err.Error())
+
+	case errors.Is(err, domain.ErrIdempotencyKeyConflict):
+		WriteError(w, r, http.StatusConflict, "IDEMPOTENCY_KEY_CONFLICT", err.Error())
+
+	case errors.Is(err, domain.ErrIdempotencyInProgress):
+		WriteError(w, r, http.StatusConflict, "IDEMPOTENCY_IN_PROGRESS", err.Error())
+
+	case errors.Is(err, domain.ErrAlreadyRefunded):
+		WriteError(w, r, http.StatusConflict, "ALREADY_REFUNDED", err.Error())
 
 	case errors.Is(err, domain.ErrDuplicateIdempotencyKey):
 		WriteError(w, r, http.StatusConflict, "DUPLICATE_IDEMPOTENCY_KEY", err.Error())

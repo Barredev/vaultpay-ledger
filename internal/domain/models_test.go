@@ -1,7 +1,9 @@
 package domain
 
 import (
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -63,5 +65,23 @@ func TestIsBalancedEntries(t *testing.T) {
 				t.Errorf("IsBalancedEntries() = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestLedgerCursor_RoundTripAndValidation(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	id := uuid.New()
+	token := LedgerCursor{CreatedAt: now, ID: id}.Encode()
+
+	decoded, err := DecodeLedgerCursor(token)
+	if err != nil {
+		t.Fatalf("DecodeLedgerCursor() unexpected error: %v", err)
+	}
+	if !decoded.CreatedAt.Equal(now) || decoded.ID != id {
+		t.Fatalf("decoded = (%v, %s), want (%v, %s)", decoded.CreatedAt, decoded.ID, now, id)
+	}
+
+	if _, err := DecodeLedgerCursor("!!!not-valid-base64!!!"); !errors.Is(err, ErrInvalidCursor) {
+		t.Fatalf("malformed cursor err = %v, want %v", err, ErrInvalidCursor)
 	}
 }

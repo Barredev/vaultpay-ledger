@@ -22,6 +22,7 @@ type TopUpParams struct {
 	Amount         int64
 	Currency       string
 	IdempotencyKey string
+	RequestHash    string
 	Metadata       map[string]any
 }
 
@@ -32,7 +33,16 @@ type TransferParams struct {
 	Amount         int64
 	Currency       string
 	IdempotencyKey string
+	RequestHash    string
 	Metadata       map[string]any
+}
+
+// RefundParams carries validated inputs for refunding a previous TRANSFER transaction.
+type RefundParams struct {
+	OriginalTransactionID uuid.UUID
+	Reason                string
+	IdempotencyKey        string
+	RequestHash           string
 }
 
 // LedgerRepository persists accounts and double-entry ledger movements in PostgreSQL
@@ -98,32 +108,309 @@ func (r *LedgerRepository) GetAccountByID(ctx context.Context, id uuid.UUID) (do
 }
 
 // TopUp debits SYSTEM_TREASURY_IDR and credits the destination user account atomically.
-func (r *LedgerRepository) TopUp(ctx context.Context, params TopUpParams) (domain.TransactionResult, error) {
-	return r.executeTwoLegMovement(ctx, movementParams{
-		txType:                   domain.TxTypeTopUp,
-		fromAccountID:            domain.SystemTreasuryIDIDR,
-		toAccountID:              params.AccountID,
-		amount:                   params.Amount,
-		currency:                 params.Currency,
-		idempotencyKey:           params.IdempotencyKey,
-		metadata:                 params.Metadata,
-		requireNonNegativeSender: false, // SYSTEM_TREASURY is allowed to go negative (liability offset).
+// Returns (result, replayed, error) where replayed=true indicates an idempotent replay.
+func (r *LedgerRepository) TopUp(ctx context.Context, params TopUpParams) (domain.TransactionResult, bool, error) {
+	return r.executeIdempotent(ctx, params.IdempotencyKey, params.RequestHash, func(ctx context.Context, tx pgx.Tx) (domain.TransactionResult, error) {
+		return executeTwoLegMovementInTx(ctx, tx, movementParams{
+			txType:                   domain.TxTypeTopUp,
+			fromAccountID:            domain.SystemTreasuryIDIDR,
+			toAccountID:              params.AccountID,
+			amount:                   params.Amount,
+			currency:                 params.Currency,
+			idempotencyKey:           params.IdempotencyKey,
+			metadata:                 params.Metadata,
+			requireNonNegativeSender: false, // SYSTEM_TREASURY is allowed to go negative (liability offset).
+		})
 	})
 }
 
 // Transfer moves funds atomically from one user wallet to another with consistent
 // lock ordering so concurrent opposite-direction transfers (A->B & B->A) never deadlock.
-func (r *LedgerRepository) Transfer(ctx context.Context, params TransferParams) (domain.TransactionResult, error) {
-	return r.executeTwoLegMovement(ctx, movementParams{
-		txType:                   domain.TxTypeTransfer,
-		fromAccountID:            params.FromAccountID,
-		toAccountID:              params.ToAccountID,
-		amount:                   params.Amount,
-		currency:                 params.Currency,
-		idempotencyKey:           params.IdempotencyKey,
-		metadata:                 params.Metadata,
-		requireNonNegativeSender: true,
+func (r *LedgerRepository) Transfer(ctx context.Context, params TransferParams) (domain.TransactionResult, bool, error) {
+	return r.executeIdempotent(ctx, params.IdempotencyKey, params.RequestHash, func(ctx context.Context, tx pgx.Tx) (domain.TransactionResult, error) {
+		return executeTwoLegMovementInTx(ctx, tx, movementParams{
+			txType:                   domain.TxTypeTransfer,
+			fromAccountID:            params.FromAccountID,
+			toAccountID:              params.ToAccountID,
+			amount:                   params.Amount,
+			currency:                 params.Currency,
+			idempotencyKey:           params.IdempotencyKey,
+			metadata:                 params.Metadata,
+			requireNonNegativeSender: true,
+		})
 	})
+}
+
+// Refund reverses an existing TRANSFER transaction atomically by debiting the original recipient
+// and crediting the original sender. Protected against double-refund by a UNIQUE constraint on
+// ledger_transactions.reference_tx_id.
+func (r *LedgerRepository) Refund(ctx context.Context, params RefundParams) (domain.TransactionResult, bool, error) {
+	return r.executeIdempotent(ctx, params.IdempotencyKey, params.RequestHash, func(ctx context.Context, tx pgx.Tx) (domain.TransactionResult, error) {
+		var origTx struct {
+			ID       uuid.UUID
+			TxType   domain.TxType
+			Amount   int64
+			Currency string
+			Status   domain.TxStatus
+		}
+
+		err := tx.QueryRow(ctx, `
+			SELECT id, tx_type, amount, TRIM(currency), status
+			FROM ledger_transactions
+			WHERE id = $1
+		`, params.OriginalTransactionID).Scan(
+			&origTx.ID,
+			&origTx.TxType,
+			&origTx.Amount,
+			&origTx.Currency,
+			&origTx.Status,
+		)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return domain.TransactionResult{}, domain.ErrTransactionNotFound
+			}
+			return domain.TransactionResult{}, fmt.Errorf("select original transaction: %w", err)
+		}
+
+		if origTx.TxType != domain.TxTypeTransfer {
+			return domain.TransactionResult{}, domain.ErrTransactionNotRefundable
+		}
+
+		// Fast pre-check before acquiring account locks (DB UNIQUE index on reference_tx_id still enforces strictness under concurrency).
+		var alreadyRefunded bool
+		if err := tx.QueryRow(ctx,
+			`SELECT EXISTS(SELECT 1 FROM ledger_transactions WHERE reference_tx_id = $1)`,
+			origTx.ID,
+		).Scan(&alreadyRefunded); err != nil {
+			return domain.TransactionResult{}, fmt.Errorf("check existing refund: %w", err)
+		}
+		if alreadyRefunded {
+			return domain.TransactionResult{}, domain.ErrAlreadyRefunded
+		}
+
+		// Resolve original sender (DEBIT leg) and original recipient (CREDIT leg).
+		rows, err := tx.Query(ctx, `
+			SELECT account_id, direction
+			FROM ledger_entries
+			WHERE transaction_id = $1
+		`, origTx.ID)
+		if err != nil {
+			return domain.TransactionResult{}, fmt.Errorf("query original ledger entries: %w", err)
+		}
+		defer rows.Close()
+
+		var originalSenderID, originalRecipientID uuid.UUID
+		for rows.Next() {
+			var accID uuid.UUID
+			var dir domain.EntryDirection
+			if err := rows.Scan(&accID, &dir); err != nil {
+				return domain.TransactionResult{}, fmt.Errorf("scan original entry: %w", err)
+			}
+			switch dir {
+			case domain.EntryDirectionDebit:
+				originalSenderID = accID
+			case domain.EntryDirectionCredit:
+				originalRecipientID = accID
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return domain.TransactionResult{}, fmt.Errorf("iterate original entries: %w", err)
+		}
+		if originalSenderID == uuid.Nil || originalRecipientID == uuid.Nil {
+			return domain.TransactionResult{}, fmt.Errorf("corrupt original transaction %s: missing debit/credit legs", origTx.ID)
+		}
+
+		meta := map[string]any{
+			"original_transaction_id": origTx.ID.String(),
+		}
+		if strings.TrimSpace(params.Reason) != "" {
+			meta["reason"] = strings.TrimSpace(params.Reason)
+		}
+
+		return executeTwoLegMovementInTx(ctx, tx, movementParams{
+			txType:                   domain.TxTypeRefund,
+			fromAccountID:            originalRecipientID, // Money returns FROM original recipient
+			toAccountID:              originalSenderID,    // Money returns TO original sender
+			amount:                   origTx.Amount,
+			currency:                 origTx.Currency,
+			idempotencyKey:           params.IdempotencyKey,
+			referenceTxID:            &origTx.ID,
+			metadata:                 meta,
+			requireNonNegativeSender: true,
+		})
+	})
+}
+
+// ListAccountLedger returns immutable ledger entries for an account ordered newest-first
+// using keyset/cursor pagination backed by idx_ledger_entries_account_cursor.
+func (r *LedgerRepository) ListAccountLedger(
+	ctx context.Context,
+	accountID uuid.UUID,
+	cursor *domain.LedgerCursor,
+	limit int,
+) (domain.LedgerPage, error) {
+	var exists bool
+	if err := r.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM accounts WHERE id = $1)`, accountID).Scan(&exists); err != nil {
+		return domain.LedgerPage{}, fmt.Errorf("check account exists: %w", err)
+	}
+	if !exists {
+		return domain.LedgerPage{}, domain.ErrAccountNotFound
+	}
+
+	// Fetch limit+1 rows so we know whether a next page exists without running COUNT(*).
+	fetchLimit := limit + 1
+
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if cursor == nil {
+		rows, err = r.pool.Query(ctx, `
+			SELECT id, transaction_id, account_id, direction, amount, signed_amount, balance_after, created_at
+			FROM ledger_entries
+			WHERE account_id = $1
+			ORDER BY created_at DESC, id DESC
+			LIMIT $2
+		`, accountID, fetchLimit)
+	} else {
+		rows, err = r.pool.Query(ctx, `
+			SELECT id, transaction_id, account_id, direction, amount, signed_amount, balance_after, created_at
+			FROM ledger_entries
+			WHERE account_id = $1
+			  AND (created_at, id) < ($2, $3)
+			ORDER BY created_at DESC, id DESC
+			LIMIT $4
+		`, accountID, cursor.CreatedAt, cursor.ID, fetchLimit)
+	}
+	if err != nil {
+		return domain.LedgerPage{}, fmt.Errorf("query account ledger: %w", err)
+	}
+	defer rows.Close()
+
+	items := make([]domain.LedgerEntry, 0, limit)
+	for rows.Next() {
+		var e domain.LedgerEntry
+		if err := rows.Scan(
+			&e.ID,
+			&e.TransactionID,
+			&e.AccountID,
+			&e.Direction,
+			&e.Amount,
+			&e.SignedAmount,
+			&e.BalanceAfter,
+			&e.CreatedAt,
+		); err != nil {
+			return domain.LedgerPage{}, fmt.Errorf("scan ledger entry: %w", err)
+		}
+		items = append(items, e)
+	}
+	if err := rows.Err(); err != nil {
+		return domain.LedgerPage{}, fmt.Errorf("iterate ledger entries: %w", err)
+	}
+
+	hasMore := false
+	nextCursor := ""
+	if len(items) > limit {
+		hasMore = true
+		items = items[:limit]
+		last := items[len(items)-1]
+		nextCursor = domain.LedgerCursor{
+			CreatedAt: last.CreatedAt,
+			ID:        last.ID,
+		}.Encode()
+	}
+
+	return domain.LedgerPage{
+		AccountID:  accountID,
+		Items:      items,
+		NextCursor: nextCursor,
+		HasMore:    hasMore,
+	}, nil
+}
+
+// executeIdempotent wraps a financial mutation in a single PostgreSQL ACID transaction together with
+// idempotency_records. Because INSERT ... ON CONFLICT DO NOTHING serializes concurrent retries on the
+// primary key index, identical concurrent retries wait for Tx1 to commit and then cleanly replay Tx1's
+// response without ever double-charging or leaving orphaned PROCESSING locks on crashes.
+func (r *LedgerRepository) executeIdempotent(
+	ctx context.Context,
+	idempotencyKey string,
+	requestHash string,
+	fn func(ctx context.Context, tx pgx.Tx) (domain.TransactionResult, error),
+) (domain.TransactionResult, bool, error) {
+	if strings.TrimSpace(requestHash) == "" {
+		requestHash = idempotencyKey
+	}
+
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return domain.TransactionResult{}, false, fmt.Errorf("begin idempotent tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	cmdTag, err := tx.Exec(ctx, `
+		INSERT INTO idempotency_records (idempotency_key, request_hash, status, expires_at)
+		VALUES ($1, $2, 'PROCESSING', NOW() + INTERVAL '24 hours')
+		ON CONFLICT (idempotency_key) DO NOTHING
+	`, idempotencyKey, requestHash)
+	if err != nil {
+		return domain.TransactionResult{}, false, fmt.Errorf("claim idempotency key: %w", err)
+	}
+
+	// Key already exists (either previously completed, or just committed by a concurrent identical retry).
+	if cmdTag.RowsAffected() == 0 {
+		var (
+			storedHash string
+			status     string
+			respBody   []byte
+		)
+		err := tx.QueryRow(ctx, `
+			SELECT request_hash, status, response_body
+			FROM idempotency_records
+			WHERE idempotency_key = $1
+		`, idempotencyKey).Scan(&storedHash, &status, &respBody)
+		if err != nil {
+			return domain.TransactionResult{}, false, fmt.Errorf("load existing idempotency record: %w", err)
+		}
+
+		if storedHash != requestHash {
+			return domain.TransactionResult{}, false, domain.ErrIdempotencyKeyConflict
+		}
+		if status != "COMPLETED" || len(respBody) == 0 {
+			return domain.TransactionResult{}, false, domain.ErrIdempotencyInProgress
+		}
+
+		var replayed domain.TransactionResult
+		if err := json.Unmarshal(respBody, &replayed); err != nil {
+			return domain.TransactionResult{}, false, fmt.Errorf("unmarshal replayed response: %w", err)
+		}
+		return replayed, true, nil
+	}
+
+	// We own the key: execute the financial mutation inside the exact same ACID transaction.
+	result, err := fn(ctx, tx)
+	if err != nil {
+		return domain.TransactionResult{}, false, err
+	}
+
+	respBytes, err := json.Marshal(result)
+	if err != nil {
+		return domain.TransactionResult{}, false, fmt.Errorf("marshal transaction result: %w", err)
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE idempotency_records
+		SET status = 'COMPLETED', response_code = 201, response_body = $2
+		WHERE idempotency_key = $1
+	`, idempotencyKey, respBytes); err != nil {
+		return domain.TransactionResult{}, false, fmt.Errorf("complete idempotency record: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return domain.TransactionResult{}, false, fmt.Errorf("commit idempotent tx: %w", err)
+	}
+
+	return result, false, nil
 }
 
 type movementParams struct {
@@ -138,20 +425,13 @@ type movementParams struct {
 	requireNonNegativeSender bool
 }
 
-func (r *LedgerRepository) executeTwoLegMovement(ctx context.Context, p movementParams) (domain.TransactionResult, error) {
+func executeTwoLegMovementInTx(ctx context.Context, tx pgx.Tx, p movementParams) (domain.TransactionResult, error) {
 	if p.fromAccountID == p.toAccountID {
 		return domain.TransactionResult{}, domain.ErrSameAccountTransfer
 	}
 	if p.amount <= 0 {
 		return domain.TransactionResult{}, domain.ErrInvalidAmount
 	}
-
-	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
-	if err != nil {
-		return domain.TransactionResult{}, fmt.Errorf("begin ledger tx: %w", err)
-	}
-	// Always defer rollback: after a successful tx.Commit(), Rollback is a safe no-op.
-	defer func() { _ = tx.Rollback(ctx) }()
 
 	// Step 1: Lock both account rows in deterministic ascending UUID order to prevent deadlocks.
 	firstID, secondID := domain.SortAccountIDsForLock(p.fromAccountID, p.toAccountID)
@@ -177,7 +457,7 @@ func (r *LedgerRepository) executeTwoLegMovement(ctx context.Context, p movement
 		return domain.TransactionResult{}, domain.ErrInsufficientFunds
 	}
 
-	// Step 3: Insert transaction header (enforces unique idempotency_key at DB level).
+	// Step 3: Insert transaction header (enforces unique idempotency_key & unique reference_tx_id).
 	metaBytes := []byte("{}")
 	if len(p.metadata) > 0 {
 		metaBytes, err = json.Marshal(p.metadata)
@@ -205,6 +485,9 @@ func (r *LedgerRepository) executeTwoLegMovement(ctx context.Context, p movement
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == pgUniqueViolationCode {
+			if strings.Contains(pgErr.ConstraintName, "reference_tx_id") {
+				return domain.TransactionResult{}, domain.ErrAlreadyRefunded
+			}
 			return domain.TransactionResult{}, domain.ErrDuplicateIdempotencyKey
 		}
 		return domain.TransactionResult{}, fmt.Errorf("insert ledger_transaction: %w", err)
@@ -241,10 +524,6 @@ func (r *LedgerRepository) executeTwoLegMovement(ctx context.Context, p movement
 	entries := []domain.LedgerEntry{debitEntry, creditEntry}
 	if !domain.IsBalancedEntries(entries) {
 		return domain.TransactionResult{}, errors.New("ledger invariant violation: entries do not sum to zero")
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return domain.TransactionResult{}, fmt.Errorf("commit ledger tx: %w", err)
 	}
 
 	return domain.TransactionResult{
