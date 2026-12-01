@@ -9,7 +9,7 @@ import (
 )
 
 // NewRouter builds the root HTTP handler with core operational middlewares and routes.
-func NewRouter(logger *slog.Logger, health *HealthHandler) http.Handler {
+func NewRouter(logger *slog.Logger, health *HealthHandler, ledger *LedgerHandler) http.Handler {
 	r := chi.NewRouter()
 
 	r.Use(middleware.RequestID)
@@ -19,6 +19,16 @@ func NewRouter(logger *slog.Logger, health *HealthHandler) http.Handler {
 
 	r.Get("/health", health.Liveness)
 	r.Get("/ready", health.Readiness)
+
+	if ledger != nil {
+		r.Route("/v1", func(r chi.Router) {
+			r.Post("/accounts", ledger.CreateAccount)
+			r.Get("/accounts/{id}", ledger.GetAccount)
+
+			r.Post("/transactions/topup", ledger.TopUp)
+			r.Post("/transactions/transfer", ledger.Transfer)
+		})
+	}
 
 	return r
 }

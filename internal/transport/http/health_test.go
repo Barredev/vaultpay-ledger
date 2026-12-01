@@ -25,7 +25,7 @@ func discardLogger() *slog.Logger {
 
 func TestLivenessEndpoint(t *testing.T) {
 	health := NewHealthHandler(nil, nil, time.Second)
-	router := NewRouter(discardLogger(), health)
+	router := NewRouter(discardLogger(), health, nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/health", nil)
 	rec := httptest.NewRecorder()
@@ -90,7 +90,7 @@ func TestReadinessEndpoint(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			health := NewHealthHandler(tc.postgres, tc.redis, time.Second)
-			router := NewRouter(discardLogger(), health)
+			router := NewRouter(discardLogger(), health, nil)
 
 			req := httptest.NewRequest(http.MethodGet, "/ready", nil)
 			rec := httptest.NewRecorder()

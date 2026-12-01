@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/Barredev/vaultpay-ledger/internal/config"
+	"github.com/Barredev/vaultpay-ledger/internal/repository/postgres"
+	"github.com/Barredev/vaultpay-ledger/internal/service"
 	httptransport "github.com/Barredev/vaultpay-ledger/internal/transport/http"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
@@ -49,6 +51,21 @@ func main() {
 	}
 	defer pgPool.Close()
 
+	// Run embedded SQL migrations idempotently on startup.
+	startupCtx, cancelStartup := context.WithTimeout(rootCtx, 10*time.Second)
+	defer cancelStartup()
+	if err := pgPool.Ping(startupCtx); err != nil {
+		logger.Error("failed to connect to postgres", slog.Any("error", err))
+		os.Exit(1)
+	}
+	logger.Info("connected to postgres")
+
+	if err := postgres.RunMigrations(startupCtx, pgPool); err != nil {
+		logger.Error("failed to run database migrations", slog.Any("error", err))
+		os.Exit(1)
+	}
+	logger.Info("database migrations up to date")
+
 	// Initialize Redis client.
 	redisClient := redis.NewClient(&redis.Options{
 		Addr:     cfg.RedisAddr,
@@ -61,22 +78,19 @@ func main() {
 		}
 	}()
 
-	// Log initial dependency health (non-fatal so /ready accurately reports status).
-	startupCtx, cancelStartup := context.WithTimeout(rootCtx, 3*time.Second)
-	defer cancelStartup()
-	if err := pgPool.Ping(startupCtx); err != nil {
-		logger.Warn("postgres not ready at startup", slog.Any("error", err))
-	} else {
-		logger.Info("connected to postgres")
-	}
 	if err := redisClient.Ping(startupCtx).Err(); err != nil {
 		logger.Warn("redis not ready at startup", slog.Any("error", err))
 	} else {
 		logger.Info("connected to redis")
 	}
 
+	// Dependency injection: Repository -> Service -> HTTP Handlers -> Router.
+	ledgerRepo := postgres.NewLedgerRepository(pgPool)
+	ledgerSvc := service.NewLedgerService(ledgerRepo)
+	ledgerHandler := httptransport.NewLedgerHandler(ledgerSvc, logger)
 	healthHandler := httptransport.NewHealthHandler(pgPool, redisPinger{client: redisClient}, 2*time.Second)
-	router := httptransport.NewRouter(logger, healthHandler)
+
+	router := httptransport.NewRouter(logger, healthHandler, ledgerHandler)
 
 	srv := &http.Server{
 		Addr:         cfg.HTTPAddr,
