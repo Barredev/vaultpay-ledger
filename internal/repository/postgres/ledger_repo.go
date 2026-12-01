@@ -158,6 +158,7 @@ func (r *LedgerRepository) Refund(ctx context.Context, params RefundParams) (dom
 			SELECT id, tx_type, amount, TRIM(currency), status
 			FROM ledger_transactions
 			WHERE id = $1
+			FOR UPDATE
 		`, params.OriginalTransactionID).Scan(
 			&origTx.ID,
 			&origTx.TxType,
