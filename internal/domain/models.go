@@ -2,6 +2,8 @@ package domain
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/json"
 	"time"
 
 	"github.com/google/uuid"
@@ -88,6 +90,42 @@ type LedgerEntry struct {
 type TransactionResult struct {
 	Transaction LedgerTransaction `json:"transaction"`
 	Entries     []LedgerEntry     `json:"entries"`
+}
+
+// LedgerCursor encodes the (created_at, id) keyset boundary for stable O(log N) pagination.
+type LedgerCursor struct {
+	CreatedAt time.Time `json:"created_at"`
+	ID        uuid.UUID `json:"id"`
+}
+
+// Encode serializes a LedgerCursor into an opaque URL-safe Base64 token.
+func (c LedgerCursor) Encode() string {
+	raw, _ := json.Marshal(c)
+	return base64.RawURLEncoding.EncodeToString(raw)
+}
+
+// DecodeLedgerCursor parses a Base64 cursor token back into a LedgerCursor.
+func DecodeLedgerCursor(token string) (LedgerCursor, error) {
+	raw, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil {
+		return LedgerCursor{}, ErrInvalidCursor
+	}
+	var c LedgerCursor
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return LedgerCursor{}, ErrInvalidCursor
+	}
+	if c.CreatedAt.IsZero() || c.ID == uuid.Nil {
+		return LedgerCursor{}, ErrInvalidCursor
+	}
+	return c, nil
+}
+
+// LedgerPage represents a cursor-paginated slice of immutable ledger entries for an account.
+type LedgerPage struct {
+	AccountID  uuid.UUID     `json:"account_id"`
+	Items      []LedgerEntry `json:"items"`
+	NextCursor string        `json:"next_cursor,omitempty"`
+	HasMore    bool          `json:"has_more"`
 }
 
 // SortAccountIDsForLock returns two UUIDs in deterministic ascending byte order.
