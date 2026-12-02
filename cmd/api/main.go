@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Barredev/vaultpay-ledger/internal/config"
+	"github.com/Barredev/vaultpay-ledger/internal/observability"
 	"github.com/Barredev/vaultpay-ledger/internal/repository/postgres"
 	redisrepo "github.com/Barredev/vaultpay-ledger/internal/repository/redis"
 	"github.com/Barredev/vaultpay-ledger/internal/service"
@@ -27,6 +28,25 @@ type redisPinger struct {
 
 func (p redisPinger) Ping(ctx context.Context) error {
 	return p.client.Ping(ctx).Err()
+}
+
+// redisRateLimiter adapts *redisrepo.SlidingWindowRateLimiter to httptransport.RateLimiter
+// so the HTTP transport package stays decoupled from Redis implementation details.
+type redisRateLimiter struct {
+	limiter *redisrepo.SlidingWindowRateLimiter
+}
+
+func (r redisRateLimiter) Allow(ctx context.Context, key string) (httptransport.RateLimitDecision, error) {
+	res, err := r.limiter.Allow(ctx, key)
+	if err != nil {
+		return httptransport.RateLimitDecision{}, err
+	}
+	return httptransport.RateLimitDecision{
+		Allowed:    res.Allowed,
+		Limit:      res.Limit,
+		Remaining:  res.Remaining,
+		RetryAfter: res.RetryAfter,
+	}, nil
 }
 
 func main() {
@@ -85,14 +105,29 @@ func main() {
 		logger.Info("connected to redis")
 	}
 
-	// Dependency injection: Repositories (Postgres + Redis) -> Service -> HTTP Handlers -> Router.
+	// Dependency injection: Observability + Repositories (Postgres + Redis) -> Service -> HTTP Handlers -> Router.
+	metrics := observability.NewMetrics()
 	ledgerRepo := postgres.NewLedgerRepository(pgPool)
 	idempotencyCache := redisrepo.NewIdempotencyCache(redisClient, 24*time.Hour)
-	ledgerSvc := service.NewLedgerService(ledgerRepo, idempotencyCache, logger)
+	ledgerSvc := service.NewLedgerService(ledgerRepo, idempotencyCache, logger).WithMetrics(metrics)
 	ledgerHandler := httptransport.NewLedgerHandler(ledgerSvc, logger)
 	healthHandler := httptransport.NewHealthHandler(pgPool, redisPinger{client: redisClient}, 2*time.Second)
 
-	router := httptransport.NewRouter(logger, healthHandler, ledgerHandler)
+	routerOpts := []httptransport.RouterOption{
+		httptransport.WithMetrics(metrics),
+	}
+	if cfg.RateLimitEnabled {
+		limiter := redisrepo.NewSlidingWindowRateLimiter(redisClient, cfg.RateLimitRequests, cfg.RateLimitWindow)
+		routerOpts = append(routerOpts, httptransport.WithRateLimiter(redisRateLimiter{limiter: limiter}))
+		logger.Info("sliding-window rate limiter enabled",
+			slog.Int("requests", cfg.RateLimitRequests),
+			slog.Duration("window", cfg.RateLimitWindow),
+		)
+	} else {
+		logger.Warn("rate limiter disabled via configuration")
+	}
+
+	router := httptransport.NewRouter(logger, healthHandler, ledgerHandler, routerOpts...)
 
 	srv := &http.Server{
 		Addr:         cfg.HTTPAddr,

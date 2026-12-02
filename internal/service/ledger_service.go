@@ -32,6 +32,12 @@ type IdempotencyCache interface {
 	Set(ctx context.Context, key string, rec redisrepo.CachedIdempotencyRecord) error
 }
 
+// MetricsRecorder defines the optional telemetry sink for financial mutations and cache lookups.
+type MetricsRecorder interface {
+	ObserveLedgerTransaction(txType domain.TxType, outcome string)
+	ObserveIdempotencyCache(result string)
+}
+
 // CreateAccountInput holds parameters for opening a new user wallet.
 type CreateAccountInput struct {
 	OwnerName string
@@ -67,9 +73,10 @@ type RefundInput struct {
 // LedgerService enforces domain validation rules and coordinates two-layer idempotency
 // (Redis fast-path + PostgreSQL authoritative source of truth).
 type LedgerService struct {
-	repo   LedgerRepository
-	cache  IdempotencyCache
-	logger *slog.Logger
+	repo    LedgerRepository
+	cache   IdempotencyCache
+	logger  *slog.Logger
+	metrics MetricsRecorder
 }
 
 // NewLedgerService creates a new LedgerService. cache and logger may be nil.
@@ -79,6 +86,12 @@ func NewLedgerService(repo LedgerRepository, cache IdempotencyCache, logger *slo
 		cache:  cache,
 		logger: logger,
 	}
+}
+
+// WithMetrics attaches an optional MetricsRecorder to track transaction and cache telemetry.
+func (s *LedgerService) WithMetrics(m MetricsRecorder) *LedgerService {
+	s.metrics = m
+	return s
 }
 
 func (s *LedgerService) CreateAccount(ctx context.Context, in CreateAccountInput) (domain.Account, error) {
@@ -99,7 +112,11 @@ func (s *LedgerService) GetAccount(ctx context.Context, id uuid.UUID) (domain.Ac
 	return s.repo.GetAccountByID(ctx, id)
 }
 
-func (s *LedgerService) TopUp(ctx context.Context, in TopUpInput) (domain.TransactionResult, bool, error) {
+func (s *LedgerService) TopUp(ctx context.Context, in TopUpInput) (res domain.TransactionResult, replayed bool, err error) {
+	defer func() {
+		s.observeTxOutcome(domain.TxTypeTopUp, replayed, err)
+	}()
+
 	key := strings.TrimSpace(in.IdempotencyKey)
 	if key == "" {
 		return domain.TransactionResult{}, false, domain.ErrMissingIdempotencyKey
@@ -140,7 +157,11 @@ func (s *LedgerService) TopUp(ctx context.Context, in TopUpInput) (domain.Transa
 	})
 }
 
-func (s *LedgerService) Transfer(ctx context.Context, in TransferInput) (domain.TransactionResult, bool, error) {
+func (s *LedgerService) Transfer(ctx context.Context, in TransferInput) (res domain.TransactionResult, replayed bool, err error) {
+	defer func() {
+		s.observeTxOutcome(domain.TxTypeTransfer, replayed, err)
+	}()
+
 	key := strings.TrimSpace(in.IdempotencyKey)
 	if key == "" {
 		return domain.TransactionResult{}, false, domain.ErrMissingIdempotencyKey
@@ -187,7 +208,11 @@ func (s *LedgerService) Transfer(ctx context.Context, in TransferInput) (domain.
 	})
 }
 
-func (s *LedgerService) Refund(ctx context.Context, in RefundInput) (domain.TransactionResult, bool, error) {
+func (s *LedgerService) Refund(ctx context.Context, in RefundInput) (res domain.TransactionResult, replayed bool, err error) {
+	defer func() {
+		s.observeTxOutcome(domain.TxTypeRefund, replayed, err)
+	}()
+
 	key := strings.TrimSpace(in.IdempotencyKey)
 	if key == "" {
 		return domain.TransactionResult{}, false, domain.ErrMissingIdempotencyKey
@@ -247,14 +272,18 @@ func (s *LedgerService) runWithRedisFastPath(
 	if s.cache != nil {
 		cached, hit, err := s.cache.Get(ctx, key)
 		if err != nil {
+			s.observeCache("error")
 			if s.logger != nil {
 				s.logger.Warn("redis idempotency lookup failed, falling back to postgres", slog.Any("error", err))
 			}
 		} else if hit {
+			s.observeCache("hit")
 			if cached.RequestHash != reqHash {
 				return domain.TransactionResult{}, false, domain.ErrIdempotencyKeyConflict
 			}
 			return cached.Result, true, nil
+		} else {
+			s.observeCache("miss")
 		}
 	}
 
@@ -275,6 +304,26 @@ func (s *LedgerService) runWithRedisFastPath(
 	}
 
 	return res, replayed, nil
+}
+
+func (s *LedgerService) observeTxOutcome(txType domain.TxType, replayed bool, err error) {
+	if s.metrics == nil {
+		return
+	}
+	outcome := "committed"
+	if err != nil {
+		outcome = "failed"
+	} else if replayed {
+		outcome = "replayed"
+	}
+	s.metrics.ObserveLedgerTransaction(txType, outcome)
+}
+
+func (s *LedgerService) observeCache(result string) {
+	if s.metrics == nil {
+		return
+	}
+	s.metrics.ObserveIdempotencyCache(result)
 }
 
 func normalizeCurrency(raw string) (string, error) {

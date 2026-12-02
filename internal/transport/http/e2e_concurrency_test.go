@@ -4,14 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/Barredev/vaultpay-ledger/internal/domain"
+	"github.com/Barredev/vaultpay-ledger/internal/observability"
 	"github.com/Barredev/vaultpay-ledger/internal/repository/postgres"
 	redisrepo "github.com/Barredev/vaultpay-ledger/internal/repository/redis"
 	"github.com/Barredev/vaultpay-ledger/internal/service"
@@ -19,6 +22,23 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 )
+
+type testRedisRateLimiterAdapter struct {
+	limiter *redisrepo.SlidingWindowRateLimiter
+}
+
+func (a testRedisRateLimiterAdapter) Allow(ctx context.Context, key string) (RateLimitDecision, error) {
+	res, err := a.limiter.Allow(ctx, key)
+	if err != nil {
+		return RateLimitDecision{}, err
+	}
+	return RateLimitDecision{
+		Allowed:    res.Allowed,
+		Limit:      res.Limit,
+		Remaining:  res.Remaining,
+		RetryAfter: res.RetryAfter,
+	}, nil
+}
 
 func setupLiveHTTPServer(t *testing.T) (*httptest.Server, *postgres.LedgerRepository) {
 	t.Helper()
@@ -288,4 +308,115 @@ func TestE2E_HTTP_ConcurrentIdempotencyAndDoubleSpend(t *testing.T) {
 			t.Fatalf("global invariant broken: err=%v accountSum=%d entrySum=%d", err, accountSum, entrySum)
 		}
 	})
+}
+
+func TestE2E_HTTP_RateLimitAndMetrics(t *testing.T) {
+	dsn := os.Getenv("DATABASE_URL")
+	if dsn == "" {
+		dsn = "postgres://vaultpay:vaultpay_secret@localhost:5433/vaultpay?sslmode=disable"
+	}
+	redisAddr := os.Getenv("REDIS_ADDR")
+	if redisAddr == "" {
+		redisAddr = "localhost:6379"
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	pgPool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		if os.Getenv("REQUIRE_INTEGRATION_TESTS") == "true" {
+			t.Fatalf("create pg pool: %v", err)
+		}
+		t.Skipf("skipping HTTP rate-limit e2e test: %v", err)
+	}
+	if err := pgPool.Ping(ctx); err != nil {
+		pgPool.Close()
+		if os.Getenv("REQUIRE_INTEGRATION_TESTS") == "true" {
+			t.Fatalf("ping postgres: %v", err)
+		}
+		t.Skipf("skipping HTTP rate-limit e2e test (postgres unreachable): %v", err)
+	}
+	defer pgPool.Close()
+
+	if err := postgres.RunMigrations(ctx, pgPool); err != nil {
+		t.Fatalf("run migrations: %v", err)
+	}
+
+	redisClient := redis.NewClient(&redis.Options{Addr: redisAddr})
+	if err := redisClient.Ping(ctx).Err(); err != nil {
+		_ = redisClient.Close()
+		if os.Getenv("REQUIRE_INTEGRATION_TESTS") == "true" {
+			t.Fatalf("ping redis: %v", err)
+		}
+		t.Skipf("skipping HTTP rate-limit e2e test (redis unreachable): %v", err)
+	}
+	defer func() { _ = redisClient.Close() }()
+
+	logger := discardLogger()
+	metrics := observability.NewMetrics()
+	repo := postgres.NewLedgerRepository(pgPool)
+	cache := redisrepo.NewIdempotencyCache(redisClient, 5*time.Minute)
+	svc := service.NewLedgerService(repo, cache, logger).WithMetrics(metrics)
+	handler := NewLedgerHandler(svc, logger)
+	health := NewHealthHandler(pgPool, pingFunc(func(ctx context.Context) error { return redisClient.Ping(ctx).Err() }), 2*time.Second)
+	limiter := redisrepo.NewSlidingWindowRateLimiter(redisClient, 3, 2*time.Second)
+
+	srv := httptest.NewServer(NewRouter(
+		logger,
+		health,
+		handler,
+		WithMetrics(metrics),
+		WithRateLimiter(testRedisRateLimiterAdapter{limiter: limiter}),
+	))
+	defer srv.Close()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	apiKey := "e2e-rl-key-" + uuid.NewString()
+
+	// 3 requests must succeed, 4th must be rate-limited with 429 + Retry-After.
+	for i := 0; i < 4; i++ {
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/accounts", bytes.NewBufferString(`{"owner_name":"RL User","currency":"IDR"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-API-Key", apiKey)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("request %d failed: %v", i+1, err)
+		}
+		_ = resp.Body.Close()
+
+		if i < 3 {
+			if resp.StatusCode != http.StatusCreated {
+				t.Fatalf("request %d status = %d, want 201", i+1, resp.StatusCode)
+			}
+		} else {
+			if resp.StatusCode != http.StatusTooManyRequests {
+				t.Fatalf("4th request status = %d, want 429", resp.StatusCode)
+			}
+			if resp.Header.Get("Retry-After") == "" {
+				t.Fatalf("expected Retry-After header on 429 response")
+			}
+		}
+	}
+
+	// /metrics must bypass rate limiting and expose HTTP + rate limit rejection metrics.
+	metricsResp, err := client.Get(srv.URL + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	defer metricsResp.Body.Close()
+	if metricsResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d, want 200", metricsResp.StatusCode)
+	}
+	raw, _ := io.ReadAll(metricsResp.Body)
+	body := string(raw)
+
+	for _, want := range []string{
+		`vaultpay_http_requests_total{method="POST",route="/v1/accounts",status="201"} 3`,
+		`vaultpay_rate_limit_rejected_total 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET /metrics missing %q", want)
+		}
+	}
 }
