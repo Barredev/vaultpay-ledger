@@ -249,3 +249,79 @@ func TestLedgerService_ListAccountLedger_Validation(t *testing.T) {
 		t.Fatalf("invalid cursor err = %v, want %v", err, domain.ErrInvalidCursor)
 	}
 }
+
+type fakeMetricsRecorder struct {
+	txOutcomes   map[string]int
+	cacheResults map[string]int
+}
+
+func (f *fakeMetricsRecorder) ObserveLedgerTransaction(txType domain.TxType, outcome string) {
+	if f.txOutcomes == nil {
+		f.txOutcomes = map[string]int{}
+	}
+	f.txOutcomes[string(txType)+":"+outcome]++
+}
+
+func (f *fakeMetricsRecorder) ObserveIdempotencyCache(result string) {
+	if f.cacheResults == nil {
+		f.cacheResults = map[string]int{}
+	}
+	f.cacheResults[result]++
+}
+
+func TestLedgerService_RecordsTransactionAndCacheMetrics(t *testing.T) {
+	accID := uuid.New()
+	txID := uuid.New()
+	store := map[string]redisrepo.CachedIdempotencyRecord{}
+	recorder := &fakeMetricsRecorder{}
+
+	repo := &fakeLedgerRepo{
+		topUpFn: func(_ context.Context, p postgres.TopUpParams) (domain.TransactionResult, bool, error) {
+			return domain.TransactionResult{
+				Transaction: domain.LedgerTransaction{ID: txID, IdempotencyKey: p.IdempotencyKey, Amount: p.Amount},
+			}, false, nil
+		},
+	}
+	cache := &fakeIdempotencyCache{
+		getFn: func(_ context.Context, key string) (redisrepo.CachedIdempotencyRecord, bool, error) {
+			rec, ok := store[key]
+			return rec, ok, nil
+		},
+		setFn: func(_ context.Context, key string, rec redisrepo.CachedIdempotencyRecord) error {
+			store[key] = rec
+			return nil
+		},
+	}
+
+	svc := NewLedgerService(repo, cache, nil).WithMetrics(recorder)
+
+	// 1. Committed transaction (cache miss -> DB commit).
+	if _, _, err := svc.TopUp(context.Background(), TopUpInput{
+		AccountID: accID, Amount: 10_000, IdempotencyKey: "k-m-1",
+	}); err != nil {
+		t.Fatalf("first TopUp failed: %v", err)
+	}
+
+	// 2. Replayed transaction (cache hit).
+	if _, _, err := svc.TopUp(context.Background(), TopUpInput{
+		AccountID: accID, Amount: 10_000, IdempotencyKey: "k-m-1",
+	}); err != nil {
+		t.Fatalf("replayed TopUp failed: %v", err)
+	}
+
+	// 3. Failed transaction (invalid amount).
+	if _, _, err := svc.TopUp(context.Background(), TopUpInput{
+		AccountID: accID, Amount: -100, IdempotencyKey: "k-m-2",
+	}); !errors.Is(err, domain.ErrInvalidAmount) {
+		t.Fatalf("expected ErrInvalidAmount, got %v", err)
+	}
+
+	if recorder.txOutcomes["TOPUP:committed"] != 1 ||
+		recorder.txOutcomes["TOPUP:replayed"] != 1 ||
+		recorder.txOutcomes["TOPUP:failed"] != 1 {
+		t.Fatalf("unexpected txOutcomes: %+v", recorder.txOutcomes)
+	}
+	if recorder.cacheResults["miss"] != 1 || recorder.cacheResults["hit"] != 1 {
+		t.Fatalf("unexpected cacheResults: %+v", recorder.cacheResults)
+	}
+}
