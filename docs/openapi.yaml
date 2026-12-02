@@ -1,0 +1,744 @@
+openapi: 3.0.3
+info:
+  title: VaultPay Ledger API
+  version: 1.0.0
+  description: |
+    High-concurrency, idempotent digital wallet and double-entry payment ledger service built in Go, PostgreSQL, and Redis.
+
+    ### Key Engineering Guarantees
+    - **Double-Entry Invariant:** Every financial mutation writes balanced immutable `DEBIT` and `CREDIT` legs (`SUM(signed_amount) = 0`), with `SYSTEM_TREASURY_IDR` (`00000000-0000-0000-0000-000000000001`) acting as the top-up counterpart so `SUM(accounts.balance) = 0` globally.
+    - **Deadlock-Free Concurrency:** Transfers lock participating accounts in deterministic ascending UUID order (`SELECT ... ORDER BY id ASC FOR UPDATE`).
+    - **Two-Layer Idempotency:** All money-moving endpoints require `Idempotency-Key`. Redis provides a sub-millisecond fast-path cache while PostgreSQL `idempotency_records` + SHA-256 request payload hashing remain the authoritative ACID source of truth. Replayed responses include `Idempotency-Replayed: true`.
+    - **Atomic Sliding-Window Rate Limiting:** All `/v1/*` endpoints are protected by a Redis Lua sliding-window rate limiter keyed by `X-API-Key` (if present) or client IP, returning standard `X-RateLimit-*` and `Retry-After` headers.
+    - **Integer Minor Units:** All monetary amounts are represented as signed 64-bit integers (`int64`, e.g., IDR rupiah) — never floating-point numbers.
+  contact:
+    name: Akbar Syakir (Barredev)
+    url: https://github.com/Barredev/vaultpay-ledger
+
+servers:
+  - url: http://localhost:8080
+    description: Local development server
+
+tags:
+  - name: Operations
+    description: Health probes and Prometheus observability endpoints (exempt from rate limiting)
+  - name: Accounts
+    description: Wallet creation, balance lookup, and cursor-paginated ledger history
+  - name: Transactions
+    description: Idempotent double-entry money movements (top-up, P2P transfer, refund)
+
+paths:
+  /health:
+    get:
+      tags: [Operations]
+      summary: Liveness probe
+      description: Verifies that the Go HTTP process is alive and serving requests.
+      operationId: getHealth
+      responses:
+        "200":
+          description: Service is alive
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+
+  /ready:
+    get:
+      tags: [Operations]
+      summary: Readiness probe
+      description: Pings PostgreSQL and Redis within a 2-second bounded timeout to determine whether the instance can receive traffic.
+      operationId: getReadiness
+      responses:
+        "200":
+          description: All downstream dependencies are healthy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadinessResponse"
+        "503":
+          description: One or more dependencies are degraded or unreachable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadinessResponse"
+              example:
+                status: degraded
+                checks:
+                  postgres: ok
+                  redis: down
+
+  /metrics:
+    get:
+      tags: [Operations]
+      summary: Prometheus metrics scrape endpoint
+      description: |
+        Exposes Go runtime/process collectors plus custom VaultPay metrics:
+        - `vaultpay_http_requests_total{method,route,status}`
+        - `vaultpay_http_request_duration_seconds{method,route}`
+        - `vaultpay_ledger_transactions_total{type,outcome}`
+        - `vaultpay_idempotency_cache_total{result}`
+        - `vaultpay_rate_limit_rejected_total`
+      operationId: getMetrics
+      responses:
+        "200":
+          description: Prometheus text exposition payload
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /v1/accounts:
+    post:
+      tags: [Accounts]
+      summary: Create a new user wallet account
+      operationId: createAccount
+      parameters:
+        - $ref: "#/components/parameters/OptionalAPIKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateAccountRequest"
+            example:
+              owner_name: Akbar Syakir
+              currency: IDR
+      responses:
+        "201":
+          description: Account created with initial zero balance
+          headers:
+            X-RateLimit-Limit:
+              $ref: "#/components/headers/X-RateLimit-Limit"
+            X-RateLimit-Remaining:
+              $ref: "#/components/headers/X-RateLimit-Remaining"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Account"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "429":
+          $ref: "#/components/responses/RateLimitExceeded"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/accounts/{id}:
+    get:
+      tags: [Accounts]
+      summary: Get account details and current balance
+      operationId: getAccount
+      parameters:
+        - $ref: "#/components/parameters/AccountId"
+        - $ref: "#/components/parameters/OptionalAPIKey"
+      responses:
+        "200":
+          description: Account details
+          headers:
+            X-RateLimit-Limit:
+              $ref: "#/components/headers/X-RateLimit-Limit"
+            X-RateLimit-Remaining:
+              $ref: "#/components/headers/X-RateLimit-Remaining"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Account"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/AccountNotFound"
+        "429":
+          $ref: "#/components/responses/RateLimitExceeded"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/accounts/{id}/ledger:
+    get:
+      tags: [Accounts]
+      summary: List immutable ledger entries for an account (keyset pagination)
+      description: |
+        Returns ledger entries in reverse chronological order `(created_at DESC, id DESC)` using O(log N) keyset cursor pagination backed by composite index `idx_ledger_entries_account_cursor`.
+      operationId: listAccountLedger
+      parameters:
+        - $ref: "#/components/parameters/AccountId"
+        - $ref: "#/components/parameters/OptionalAPIKey"
+        - name: cursor
+          in: query
+          required: false
+          description: Opaque URL-safe Base64 cursor token returned in `next_cursor` of the previous page.
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          description: Number of items to return per page (1 to 100, defaults to 20).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+      responses:
+        "200":
+          description: Paginated ledger entries
+          headers:
+            X-RateLimit-Limit:
+              $ref: "#/components/headers/X-RateLimit-Limit"
+            X-RateLimit-Remaining:
+              $ref: "#/components/headers/X-RateLimit-Remaining"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LedgerPage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/AccountNotFound"
+        "429":
+          $ref: "#/components/responses/RateLimitExceeded"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/transactions/topup:
+    post:
+      tags: [Transactions]
+      summary: Top up a wallet from SYSTEM_TREASURY_IDR
+      description: |
+        Atomically debits `SYSTEM_TREASURY_IDR` and credits the destination user account inside a single ACID transaction with two-layer idempotency.
+      operationId: createTopUp
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/OptionalAPIKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TopUpRequest"
+            example:
+              account_id: 550e8400-e29b-41d4-a716-446655440000
+              amount: 250000
+              currency: IDR
+              metadata:
+                channel: virtual_account
+      responses:
+        "201":
+          description: Top-up committed (or replayed identically from idempotency store)
+          headers:
+            Idempotency-Replayed:
+              $ref: "#/components/headers/Idempotency-Replayed"
+            X-RateLimit-Limit:
+              $ref: "#/components/headers/X-RateLimit-Limit"
+            X-RateLimit-Remaining:
+              $ref: "#/components/headers/X-RateLimit-Remaining"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TransactionResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/AccountNotFound"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/UnprocessableTransaction"
+        "429":
+          $ref: "#/components/responses/RateLimitExceeded"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/transactions/transfer:
+    post:
+      tags: [Transactions]
+      summary: Execute a deadlock-free P2P wallet transfer
+      description: |
+        Atomically transfers integer minor units from `from_account_id` to `to_account_id`. Participating rows are locked in ascending UUID order (`ORDER BY id ASC FOR UPDATE`) to eliminate circular-wait deadlocks under bidirectional contention.
+      operationId: createTransfer
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/OptionalAPIKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TransferRequest"
+            example:
+              from_account_id: 550e8400-e29b-41d4-a716-446655440000
+              to_account_id: 660e8400-e29b-41d4-a716-446655440111
+              amount: 50000
+              currency: IDR
+              metadata:
+                order_id: GRAB-ORDER-2027-001
+      responses:
+        "201":
+          description: Transfer committed (or replayed identically from idempotency store)
+          headers:
+            Idempotency-Replayed:
+              $ref: "#/components/headers/Idempotency-Replayed"
+            X-RateLimit-Limit:
+              $ref: "#/components/headers/X-RateLimit-Limit"
+            X-RateLimit-Remaining:
+              $ref: "#/components/headers/X-RateLimit-Remaining"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TransactionResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/AccountNotFound"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/UnprocessableTransaction"
+        "429":
+          $ref: "#/components/responses/RateLimitExceeded"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /v1/transactions/refund:
+    post:
+      tags: [Transactions]
+      summary: Atomically refund a previously completed TRANSFER
+      description: |
+        Creates a compensating `REFUND` transaction reversing the original `TRANSFER` legs. Protected against concurrent double-refunds by row-level `FOR UPDATE` locking on the original transaction and a `UNIQUE (reference_tx_id)` constraint in PostgreSQL.
+      operationId: createRefund
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - $ref: "#/components/parameters/OptionalAPIKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RefundRequest"
+            example:
+              original_transaction_id: 770e8400-e29b-41d4-a716-446655440222
+              reason: merchant_cancelled_order
+      responses:
+        "201":
+          description: Refund committed (or replayed identically from idempotency store)
+          headers:
+            Idempotency-Replayed:
+              $ref: "#/components/headers/Idempotency-Replayed"
+            X-RateLimit-Limit:
+              $ref: "#/components/headers/X-RateLimit-Limit"
+            X-RateLimit-Remaining:
+              $ref: "#/components/headers/X-RateLimit-Remaining"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TransactionResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/TransactionNotFound"
+        "409":
+          $ref: "#/components/responses/RefundOrIdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/UnprocessableTransaction"
+        "429":
+          $ref: "#/components/responses/RateLimitExceeded"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+components:
+  parameters:
+    AccountId:
+      name: id
+      in: path
+      required: true
+      description: UUID of the wallet account
+      schema:
+        type: string
+        format: uuid
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Client-generated unique key ensuring safe retries without double charging. Reusing the same key with a different payload returns HTTP 409.
+      schema:
+        type: string
+        minLength: 1
+        example: pay-req-9f8e7d6c-5b4a
+    OptionalAPIKey:
+      name: X-API-Key
+      in: header
+      required: false
+      description: Optional partner/client identifier used as the rate-limiter bucket key instead of source IP.
+      schema:
+        type: string
+        example: partner-merchant-01
+
+  headers:
+    Idempotency-Replayed:
+      description: Present and set to `"true"` when the response was served from Redis or PostgreSQL idempotency storage without executing a new ledger mutation.
+      schema:
+        type: string
+        enum: ["true"]
+    X-RateLimit-Limit:
+      description: Maximum number of requests allowed per sliding window.
+      schema:
+        type: integer
+        example: 100
+    X-RateLimit-Remaining:
+      description: Remaining requests available in the current sliding window.
+      schema:
+        type: integer
+        example: 94
+    Retry-After:
+      description: Whole seconds the client should wait before retrying after receiving HTTP 429.
+      schema:
+        type: integer
+        minimum: 1
+        example: 3
+
+  schemas:
+    HealthResponse:
+      type: object
+      required: [status, service]
+      properties:
+        status:
+          type: string
+          example: ok
+        service:
+          type: string
+          example: vaultpay-ledger
+
+    ReadinessResponse:
+      type: object
+      required: [status, checks]
+      properties:
+        status:
+          type: string
+          enum: [ready, degraded]
+        checks:
+          type: object
+          properties:
+            postgres:
+              type: string
+              enum: [ok, down, unconfigured]
+            redis:
+              type: string
+              enum: [ok, down, unconfigured]
+
+    CreateAccountRequest:
+      type: object
+      additionalProperties: false
+      required: [owner_name]
+      properties:
+        owner_name:
+          type: string
+          minLength: 1
+          example: Akbar Syakir
+        currency:
+          type: string
+          description: ISO 4217 currency code. Currently defaults to and supports `IDR`.
+          default: IDR
+          enum: [IDR]
+
+    TopUpRequest:
+      type: object
+      additionalProperties: false
+      required: [account_id, amount]
+      properties:
+        account_id:
+          type: string
+          format: uuid
+        amount:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Positive integer amount in minor currency units.
+        currency:
+          type: string
+          default: IDR
+          enum: [IDR]
+        metadata:
+          type: object
+          additionalProperties: true
+
+    TransferRequest:
+      type: object
+      additionalProperties: false
+      required: [from_account_id, to_account_id, amount]
+      properties:
+        from_account_id:
+          type: string
+          format: uuid
+        to_account_id:
+          type: string
+          format: uuid
+        amount:
+          type: integer
+          format: int64
+          minimum: 1
+        currency:
+          type: string
+          default: IDR
+          enum: [IDR]
+        metadata:
+          type: object
+          additionalProperties: true
+
+    RefundRequest:
+      type: object
+      additionalProperties: false
+      required: [original_transaction_id]
+      properties:
+        original_transaction_id:
+          type: string
+          format: uuid
+        reason:
+          type: string
+          example: duplicate_checkout
+
+    Account:
+      type: object
+      required: [id, owner_name, account_type, currency, balance, status, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        owner_name:
+          type: string
+        account_type:
+          type: string
+          enum: [USER, SYSTEM]
+        currency:
+          type: string
+          example: IDR
+        balance:
+          type: integer
+          format: int64
+          description: Current balance in minor currency units (`>= 0` for `USER` accounts).
+        status:
+          type: string
+          enum: [ACTIVE, FROZEN]
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    LedgerTransaction:
+      type: object
+      required: [id, idempotency_key, tx_type, amount, currency, status, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        idempotency_key:
+          type: string
+        tx_type:
+          type: string
+          enum: [TOPUP, TRANSFER, REFUND]
+        reference_tx_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: Populated only for `REFUND` transactions, referencing the original `TRANSFER`.
+        amount:
+          type: integer
+          format: int64
+        currency:
+          type: string
+          example: IDR
+        status:
+          type: string
+          enum: [COMPLETED, FAILED]
+        metadata:
+          type: object
+          additionalProperties: true
+        created_at:
+          type: string
+          format: date-time
+
+    LedgerEntry:
+      type: object
+      required: [id, transaction_id, account_id, direction, amount, signed_amount, balance_after, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        transaction_id:
+          type: string
+          format: uuid
+        account_id:
+          type: string
+          format: uuid
+        direction:
+          type: string
+          enum: [DEBIT, CREDIT]
+        amount:
+          type: integer
+          format: int64
+        signed_amount:
+          type: integer
+          format: int64
+          description: "`-amount` for `DEBIT`, `+amount` for `CREDIT`. Sum across all entries in a transaction is strictly 0."
+        balance_after:
+          type: integer
+          format: int64
+        created_at:
+          type: string
+          format: date-time
+
+    TransactionResult:
+      type: object
+      required: [transaction, entries]
+      properties:
+        transaction:
+          $ref: "#/components/schemas/LedgerTransaction"
+        entries:
+          type: array
+          minItems: 2
+          items:
+            $ref: "#/components/schemas/LedgerEntry"
+
+    LedgerPage:
+      type: object
+      required: [account_id, items, has_more]
+      properties:
+        account_id:
+          type: string
+          format: uuid
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/LedgerEntry"
+        next_cursor:
+          type: string
+          description: Present when `has_more` is true; pass as `?cursor=...` to fetch the next page.
+        has_more:
+          type: boolean
+
+    ErrorBody:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          enum:
+            - INVALID_JSON
+            - VALIDATION_ERROR
+            - ACCOUNT_NOT_FOUND
+            - TRANSACTION_NOT_FOUND
+            - INSUFFICIENT_FUNDS
+            - ACCOUNT_FROZEN
+            - TRANSACTION_NOT_REFUNDABLE
+            - IDEMPOTENCY_KEY_CONFLICT
+            - IDEMPOTENCY_IN_PROGRESS
+            - ALREADY_REFUNDED
+            - DUPLICATE_IDEMPOTENCY_KEY
+            - RATE_LIMIT_EXCEEDED
+            - INTERNAL_ERROR
+        message:
+          type: string
+        request_id:
+          type: string
+
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          $ref: "#/components/schemas/ErrorBody"
+
+  responses:
+    BadRequest:
+      description: Malformed JSON, unknown fields, missing `Idempotency-Key`, or invalid input parameters
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              code: VALIDATION_ERROR
+              message: amount must be greater than zero
+              request_id: vaultpay-000001
+    AccountNotFound:
+      description: Wallet account does not exist
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              code: ACCOUNT_NOT_FOUND
+              message: account not found
+              request_id: vaultpay-000002
+    TransactionNotFound:
+      description: Referenced transaction does not exist
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              code: TRANSACTION_NOT_FOUND
+              message: transaction not found
+              request_id: vaultpay-000003
+    IdempotencyConflict:
+      description: Idempotency-Key reused with a different request payload (`IDEMPOTENCY_KEY_CONFLICT`) or concurrent identical request still executing (`IDEMPOTENCY_IN_PROGRESS`)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              code: IDEMPOTENCY_KEY_CONFLICT
+              message: idempotency key already used with a different request payload
+              request_id: vaultpay-000004
+    RefundOrIdempotencyConflict:
+      description: Transaction has already been refunded (`ALREADY_REFUNDED`) or idempotency key conflict (`IDEMPOTENCY_KEY_CONFLICT`)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              code: ALREADY_REFUNDED
+              message: transaction has already been refunded
+              request_id: vaultpay-000005
+    UnprocessableTransaction:
+      description: Business rule violation (`INSUFFICIENT_FUNDS`, `ACCOUNT_FROZEN`, or `TRANSACTION_NOT_REFUNDABLE`)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              code: INSUFFICIENT_FUNDS
+              message: insufficient account balance
+              request_id: vaultpay-000006
+    RateLimitExceeded:
+      description: Client exceeded the Redis Lua sliding-window rate limit quota
+      headers:
+        X-RateLimit-Limit:
+          $ref: "#/components/headers/X-RateLimit-Limit"
+        X-RateLimit-Remaining:
+          $ref: "#/components/headers/X-RateLimit-Remaining"
+        Retry-After:
+          $ref: "#/components/headers/Retry-After"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              code: RATE_LIMIT_EXCEEDED
+              message: rate limit exceeded; retry later
+              request_id: vaultpay-000007
+    InternalError:
+      description: Unexpected internal server error
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error:
+              code: INTERNAL_ERROR
+              message: an unexpected error occurred
+              request_id: vaultpay-000008
