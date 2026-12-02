@@ -1,0 +1,9 @@
+.git
+.github
+.env
+bin/
+docs/
+loadtest/
+scripts/
+*.md
+*.exe

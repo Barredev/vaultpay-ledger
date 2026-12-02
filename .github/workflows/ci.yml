@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Vet, Race Tests & Integration Suite
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: vaultpay
+          POSTGRES_PASSWORD: vaultpay_secret
+          POSTGRES_DB: vaultpay
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd="pg_isready -U vaultpay -d vaultpay"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=15
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify Go modules
+        run: go mod verify
+
+      - name: Static analysis (go vet)
+        run: go vet ./...
+
+      - name: Run unit, concurrency & integration tests with -race
+        env:
+          REQUIRE_INTEGRATION_TESTS: "true"
+          DATABASE_URL: postgres://vaultpay:vaultpay_secret@127.0.0.1:5433/vaultpay?sslmode=disable
+          REDIS_ADDR: 127.0.0.1:6379
+        run: go test -race -v -count=1 ./...
+
+      - name: Build all binaries
+        run: go build ./...
+
+  docker-build:
+    name: Verify Multi-Stage Docker Image
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build production Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: vaultpay-ledger:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
